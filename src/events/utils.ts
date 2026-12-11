@@ -1,6 +1,7 @@
 import {
   LOBBYMAN,
   Lobby,
+  Machine,
   Player,
   ROOMMAN,
   SocketId,
@@ -156,4 +157,25 @@ export function inSongSelect(lobby: Lobby): boolean {
     }
   });
   return selecting;
+}
+
+/** Monotonic server time in microseconds. */
+export function serverTimeUs(): number {
+  return Number(process.hrtime.bigint() / BigInt(1000));
+}
+
+function machinePlayers({ player1, player2 }: Machine): Player[] {
+  return [player1, player2].filter((p): p is Player => Boolean(p));
+}
+
+export function inGameplay(machine: Machine): boolean {
+  return machinePlayers(machine).some((p) => p.screenName === 'ScreenGameplay');
+}
+
+export function allReadyForGameplay(lobby: Lobby): boolean {
+  const players = Object.values(lobby.machines).flatMap(machinePlayers);
+  return (
+    players.length > 0 &&
+    players.every((p) => p.screenName === 'ScreenGameplay' && p.ready)
+  );
 }

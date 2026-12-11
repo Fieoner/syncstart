@@ -21,6 +21,9 @@ import {
   RETAINED_PLAYER_KEYS,
   inSongSelect,
   responseStatusFailure,
+  allReadyForGameplay,
+  inGameplay,
+  serverTimeUs,
 } from './utils';
 import {
   CreateLobbyData,
@@ -34,10 +37,16 @@ import {
   UpdateMachinePayload,
   SelectSongPayload,
   LobbyStatePayload,
+  ClockSyncPayload,
+  ClockSyncReplyPayload,
+  SyncReadyPayload,
 } from './events.types';
 import { merge, pick } from 'lodash';
 
 import { ClientService } from '../clients/client.service';
+
+/** Longest lead-in accepted, so one machine can't stall the whole lobby */
+const MAX_PREROLL_US = 30_000_000;
 
 @WebSocketGateway({
   cors: {
@@ -63,6 +72,12 @@ export class EventsGateway
 
   private cleanupIntervalId: NodeJS.Timeout | null = null;
 
+  /** Round trip time of each socket that has a synchronized clock */
+  private syncRttUs: Record<SocketId, number> = {};
+  /** Real-time song lead-in of each machine waiting in or playing a song */
+  private prerollUs: Record<SocketId, number> = {};
+  private syncStartCounter = 0;
+
   constructor(private readonly clients: ClientService) {}
 
   afterInit() {
@@ -75,6 +90,8 @@ export class EventsGateway
       updateMachine: this.updateMachine,
       lobbyState: this.lobbyState,
       selectSong: this.selectSong,
+      clockSync: this.clockSync,
+      syncReady: this.syncReady,
     };
 
     // Start the cleanup interval to remove stale lobbies
@@ -149,6 +166,8 @@ export class EventsGateway
               'Lobby destroyed due to inactivity',
             );
             delete LOBBYMAN.machineConnections[machine.socketId];
+            delete this.syncRttUs[machine.socketId];
+            delete this.prerollUs[machine.socketId];
           }
         }
 
@@ -214,6 +233,7 @@ export class EventsGateway
     console.info('Disconnecting socket ' + socketId);
 
     this.clients.disconnect(socketId);
+    delete this.syncRttUs[socketId];
 
     if (socketId in LOBBYMAN.machineConnections) {
       this.disconnectMachine(socketId);
@@ -374,7 +394,11 @@ export class EventsGateway
     if (machine.player2 === undefined) {
       delete existingMachine.player2;
     }
+    const wasInGameplay = inGameplay(existingMachine);
     merge(existingMachine, machine);
+    if (wasInGameplay && !inGameplay(existingMachine)) {
+      delete this.prerollUs[socketId];
+    }
     const playersInSongSelectAfter = inSongSelect(lobby);
 
     // If all players have transitioned back to song select,
@@ -433,6 +457,69 @@ export class EventsGateway
     this.broadcastLobbyState(code);
 
     return undefined;
+  }
+
+  /**
+   * Answers a clock probe. A socket that reports a synchronized clock can take
+   * part in synced starts.
+   */
+  async clockSync(
+    socketId: SocketId,
+    { seq, t0, synced, rttUs }: ClockSyncPayload,
+  ): Promise<EventMessage<ClockSyncReplyPayload>> {
+    const t1 = serverTimeUs();
+    if (synced) {
+      this.syncRttUs[socketId] = Number(rttUs) || 0;
+    }
+    return { event: 'clockSync', data: { seq, t0, t1, t2: serverTimeUs() } };
+  }
+
+  /** Records the lead-in of a machine that is about to play. */
+  async syncReady(
+    socketId: SocketId,
+    { prerollUs }: SyncReadyPayload,
+  ): Promise<undefined> {
+    if (
+      socketId in LOBBYMAN.machineConnections &&
+      Number.isFinite(prerollUs) &&
+      prerollUs >= 0 &&
+      prerollUs <= MAX_PREROLL_US
+    ) {
+      this.prerollUs[socketId] = prerollUs;
+    }
+    return undefined;
+  }
+
+  /**
+   * Picks a shared start time at the moment every player becomes ready, if all
+   * machines support it. It is dropped once they are no longer all ready.
+   */
+  private updateSyncStart(code: LobbyCode) {
+    const lobby = LOBBYMAN.lobbies[code];
+    if (lobby === undefined) {
+      return;
+    }
+    const wasReady = lobby.allReady;
+    lobby.allReady = allReadyForGameplay(lobby);
+    if (!lobby.allReady) {
+      delete lobby.syncStart;
+      return;
+    }
+    const sockets = Object.keys(lobby.machines);
+    if (
+      wasReady ||
+      !sockets.every((s) => s in this.syncRttUs && s in this.prerollUs)
+    ) {
+      return;
+    }
+    const maxRtt = Math.max(...sockets.map((s) => this.syncRttUs[s]));
+    const margin = Math.min(Math.max(500_000, 250_000 + 2 * maxRtt), 3_000_000);
+    const preroll = Math.max(...sockets.map((s) => this.prerollUs[s]));
+    lobby.syncStart = {
+      id: ++this.syncStartCounter,
+      songZeroAtUs: Math.round(serverTimeUs() + margin + preroll),
+    };
+    console.log('Synced start', { code, ...lobby.syncStart, margin });
   }
 
   /**
@@ -514,6 +601,7 @@ export class EventsGateway
   }
 
   private broadcastLobbyState(code: LobbyCode) {
+    this.updateSyncStart(code);
     const lobby = this.getLobbyState(code);
     if (lobby) {
       this.clients.sendLobby(lobby, code);
@@ -538,7 +626,7 @@ export class EventsGateway
         players.push(player2);
       }
     });
-    const { songInfo } = lobby;
+    const { songInfo, syncStart } = lobby;
 
     return {
       event: 'lobbyState',
@@ -551,6 +639,7 @@ export class EventsGateway
         }),
         spectators: Object.values(lobby.spectators).map((s) => s.profileName),
         songInfo,
+        syncStart,
         code,
       },
     };
@@ -589,6 +678,7 @@ export class EventsGateway
       // In the case of `leaveLobby`, the client can manually disconnect.
     }
     delete lobby.machines[socketId];
+    delete this.prerollUs[socketId];
     delete LOBBYMAN.machineConnections[socketId];
 
     if (getPlayerCountForLobby(lobby) === 0) {
@@ -605,10 +695,7 @@ export class EventsGateway
       delete LOBBYMAN.lobbies[code];
     } else {
       // When a client disconnects, notify other clients
-      const stateMessage = this.getLobbyState(code);
-      if (stateMessage) {
-        this.clients.sendLobby(stateMessage, code);
-      }
+      this.broadcastLobbyState(code);
     }
     return true;
   }

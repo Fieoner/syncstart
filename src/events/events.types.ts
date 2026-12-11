@@ -6,6 +6,7 @@ import {
   PlayerId,
   SongInfo,
   Spectator,
+  SyncStart,
 } from '../types/models.types';
 
 export type EventType =
@@ -26,7 +27,9 @@ export type EventType =
   | 'lobbyState'
   | 'selectSong'
   | 'responseStatus'
-  | 'startSong';
+  | 'startSong'
+  | 'clockSync'
+  | 'syncReady';
 
 export type EventData =
   | CreateLobbyData
@@ -42,7 +45,10 @@ export type EventData =
   | ReadyUpResultPayload
   | LobbyStatePayload
   | SelectSongPayload
-  | StartSongPayload;
+  | StartSongPayload
+  | ClockSyncPayload
+  | ClockSyncReplyPayload
+  | SyncReadyPayload;
 
 export interface EventMessage<T = EventData> {
   event: EventType;
@@ -120,6 +126,26 @@ export interface LobbyStatePayload {
   spectators: Array<string>;
   code: LobbyCode;
   songInfo?: SongInfo;
+  syncStart?: SyncStart;
+}
+
+/** All times are integer microseconds. */
+export interface ClockSyncPayload {
+  seq: number;
+  t0: number;
+  synced: boolean;
+  rttUs: number;
+}
+
+export interface ClockSyncReplyPayload {
+  seq: number;
+  t0: number;
+  t1: number;
+  t2: number;
+}
+
+export interface SyncReadyPayload {
+  prerollUs: number;
 }
 
 export interface StartSongPayload {

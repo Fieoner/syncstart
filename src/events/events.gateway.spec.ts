@@ -329,6 +329,108 @@ describe('EventsGateway', () => {
     expect(lobby.songInfo?.title).toEqual('WOWIE');
   });
 
+  describe('syncedStart', () => {
+    const machine = (name: string, screenName: any, ready: boolean) => ({
+      player1: {
+        playerId: 'P1' as const,
+        profileName: name,
+        screenName,
+        ready,
+      },
+      // Cabinets send null for the unused player slot.
+      player2: null as any,
+    });
+    let other: WebSocket;
+    let inbox: any[][];
+
+    beforeEach(async () => {
+      other = new WebSocket('ws://localhost:' + port);
+      await new Promise((resolve) => other.on('open', resolve));
+      inbox = [[], []];
+      [client, other].forEach((c, i) =>
+        c.on('message', (m) => inbox[i].push(JSON.parse(m.toString()))),
+      );
+    });
+
+    afterEach(() => {
+      other.close();
+    });
+
+    const emit = async (c: WebSocket, event: any, data: any) => {
+      c.send(JSON.stringify({ event, data }));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    };
+    const lastState = () =>
+      inbox[0].filter((m) => m.event === 'lobbyState').pop().data;
+    const sync = (c: WebSocket, rttUs = 1000) =>
+      emit(c, 'clockSync', { seq: 1, t0: 5, synced: true, rttUs });
+    const join = async () => {
+      await emit(client, 'createLobby', {
+        machine: machine('a', 'ScreenSelectMusic', false),
+        password: '',
+      });
+      await emit(other, 'joinLobby', {
+        machine: machine('b', 'ScreenSelectMusic', false),
+        code: Object.keys(LOBBYMAN.lobbies)[0],
+        password: '',
+      });
+    };
+    const ready = async (c: WebSocket, name: string, prerollUs?: number) => {
+      if (prerollUs !== undefined) {
+        await emit(c, 'syncReady', { prerollUs });
+      }
+      await emit(c, 'updateMachine', {
+        machine: machine(name, 'ScreenGameplay', true),
+      });
+    };
+
+    it('answers clock probes', async () => {
+      await sync(client);
+      const reply = inbox[0].pop();
+      expect(reply.event).toBe('clockSync');
+      expect(reply.data).toMatchObject({ seq: 1, t0: 5 });
+      expect(reply.data.t2).toBeGreaterThanOrEqual(reply.data.t1);
+    });
+
+    it('schedules once, keeps it, and drops it', async () => {
+      await sync(client);
+      await sync(other, 400_000);
+      await join();
+      await ready(client, 'a', 2_000_000);
+      expect(lastState().syncStart).toBeUndefined();
+      const before = Number(process.hrtime.bigint() / BigInt(1000));
+      await ready(other, 'b', 4_000_000);
+      const start = lastState().syncStart;
+      // margin = 250ms + 2 * 400ms, plus the longest preroll
+      expect(start.songZeroAtUs - before).toBeGreaterThanOrEqual(5_050_000);
+      expect(start.songZeroAtUs - before).toBeLessThan(5_150_000);
+
+      await ready(client, 'a');
+      expect(lastState().syncStart).toEqual(start);
+
+      await emit(other, 'updateMachine', {
+        machine: machine('b', 'ScreenEvaluationStage', false),
+      });
+      expect(lastState().syncStart).toBeUndefined();
+    });
+
+    it('does not schedule for a mixed lobby', async () => {
+      await sync(client);
+      await join();
+      await ready(client, 'a', 2_000_000);
+      await ready(other, 'b');
+      expect(lastState().syncStart).toBeUndefined();
+    });
+
+    it('schedules when an unready machine leaves', async () => {
+      await sync(client);
+      await join();
+      await ready(client, 'a', 2_000_000);
+      await emit(other, 'leaveLobby', {});
+      expect(lastState().syncStart).toBeDefined();
+    });
+  });
+
   afterEach(() => {
     client.close();
   });

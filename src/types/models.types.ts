@@ -83,8 +83,19 @@ export interface Lobby {
 
   songInfo?: SongInfo;
 
+  // Whether every player was on gameplay and ready at the last broadcast.
+  allReady?: boolean;
+  // Shared start time, present while a synced start is in effect.
+  syncStart?: SyncStart;
+
   // Timestamp of the last activity in this lobby (for inactivity cleanup)
   lastUpdate: number;
+}
+
+export interface SyncStart {
+  id: number;
+  // Server time at which position 0 of the song should be heard.
+  songZeroAtUs: number;
 }
 
 export interface LobbyInfo {
